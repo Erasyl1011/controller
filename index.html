@@ -267,7 +267,7 @@
     <div class="hover-box">
       <span>Газ в центре:</span>
       <button id="btnHoverMinus" class="step-btn">−</button>
-      <strong id="hoverVal">32</strong>
+      <strong id="hoverVal">44</strong>
       <button id="btnHoverPlus" class="step-btn">+</button>
     </div>
     <div id="telemetry" class="telemetry">R:0 P:0 Y:0 T:0</div>
@@ -307,15 +307,17 @@
     let device = null;
     let writeChar = null;
     let flightActive = false;
+    let landingActive = false;
+    let takeoffBoostUntil = 0;
     let sportMode = false;
-    let hoverThrottle = 32;
+    let hoverThrottle = 44;
     let writeQueue = Promise.resolve();
 
     const ctrl = {
       roll: 0,
       pitch: 0,
       yaw: 0,
-      throttleOffset: 0
+      throttleOverride: null
     };
 
     const statusEl = document.getElementById("status");
@@ -333,12 +335,12 @@
       return Math.max(-100, Math.min(100, Math.round(v)));
     }
 
-    function shapeAxis(raw, maxLimit) {
+    function shapeTilt(raw, maxLimit) {
       const deadzone = 0.12;
       const abs = Math.abs(raw);
       if (abs < deadzone) return 0;
       const norm = (abs - deadzone) / (1 - deadzone);
-      const curved = Math.pow(norm, 1.45);
+      const curved = Math.pow(norm, 1.35);
       return clamp(Math.sign(raw) * curved * maxLimit);
     }
 
@@ -364,7 +366,7 @@
       return writeQueue;
     }
 
-    async function sendCmdRepeat(bytes, times = 2, delayMs = 30) {
+    async function sendCmdRepeat(bytes, times = 2, delayMs = 28) {
       for (let i = 0; i < times; i++) {
         await enqueuePacket(bytes);
         if (i < times - 1) await new Promise(r => setTimeout(r, delayMs));
@@ -385,6 +387,7 @@
 
         device.addEventListener("gattserverdisconnected", () => {
           flightActive = false;
+          landingActive = false;
           writeChar = null;
           setStatus("Связь потеряна", "");
         });
@@ -419,24 +422,56 @@
 
     document.getElementById("btnTakeoff").addEventListener("click", async () => {
       if (!isConnected()) return;
+      landingActive = false;
       flightActive = true;
-      setStatus("В ПОЛЁТЕ", "fly");
-      await sendCmdRepeat([0x11, 0x01, 0x01], 2, 30);
-      await new Promise(r => setTimeout(r, 80));
-      await sendCmdRepeat([0x10, 0, 0, 0, 72], 2, 30);
+      takeoffBoostUntil = Date.now() + 380;
+      setStatus("ВЗЛЁТ / В ПОЛЁТЕ", "fly");
+      await sendCmdRepeat([0x11, 0x01, 0x01], 2, 25);
     });
 
+    // Плавная контролируемая посадка: ступенчатое снижение газа + выравнивание осей
     document.getElementById("btnLand").addEventListener("click", async () => {
-      if (!isConnected()) return;
+      if (!isConnected() || landingActive) return;
+      landingActive = true;
+      flightActive = true;
+      takeoffBoostUntil = 0;
+      ctrl.roll = 0;
+      ctrl.pitch = 0;
+      ctrl.yaw = 0;
+      setStatus("Плавная посадка...", "ok");
+
+      await sendCmdRepeat([0x11, 0x01, 0x02], 2, 25);
+
+      const ramp = [
+        Math.max(24, hoverThrottle - 12),
+        18,
+        6,
+        -12,
+        -30,
+        -50
+      ];
+
+      for (const stepThrottle of ramp) {
+        if (!landingActive || !isConnected()) return;
+        ctrl.throttleOverride = stepThrottle;
+        await new Promise(r => setTimeout(r, 190));
+      }
+
+      if (!landingActive) return;
       flightActive = false;
-      ctrl.roll = ctrl.pitch = ctrl.yaw = ctrl.throttleOffset = 0;
-      setStatus("Посадка...", "ok");
-      await sendCmdRepeat([0x11, 0x01, 0x02], 3, 35);
+      landingActive = false;
+      ctrl.throttleOverride = null;
+      await sendCmdRepeat([0x10, 0, 0, 0, 0], 2, 20);
+      await sendCmdRepeat([0x11, 0x01, 0x03], 3, 25);
+      setStatus(`Сел: ${device.name || "PETRONE"}`, "ok");
     });
 
     document.getElementById("btnStop").addEventListener("click", async () => {
       flightActive = false;
-      ctrl.roll = ctrl.pitch = ctrl.yaw = ctrl.throttleOffset = 0;
+      landingActive = false;
+      takeoffBoostUntil = 0;
+      ctrl.roll = ctrl.pitch = ctrl.yaw = 0;
+      ctrl.throttleOverride = null;
       setStatus("СТОП МОТОРОВ", "");
       if (!isConnected()) return;
       await sendCmdRepeat([0x10, 0, 0, 0, 0], 2, 20);
@@ -455,17 +490,18 @@
     });
 
     document.getElementById("btnHoverPlus").addEventListener("click", () => {
-      hoverThrottle = Math.min(70, hoverThrottle + 4);
+      hoverThrottle = Math.min(80, hoverThrottle + 4);
       hoverValEl.textContent = hoverThrottle;
     });
 
-    // Ползунок газа: держишь вверх/вниз — тянет постоянно пока держишь, отпустил — возвращается в центр
+    // Линейный быстрый ползунок газа без задержек и кривых
     (function setupThrottle() {
       const track = document.getElementById("throttleTrack");
       const thumb = document.getElementById("throttleThumb");
       let activeId = null;
 
       function applyFromY(clientY) {
+        if (landingActive) landingActive = false;
         const rect = track.getBoundingClientRect();
         const pad = 24;
         const usableH = Math.max(20, rect.height - pad * 2);
@@ -473,16 +509,29 @@
         const relY = Math.max(-halfH, Math.min(halfH, clientY - (rect.top + rect.height / 2)));
         thumb.style.top = `calc(50% + ${relY}px)`;
 
-        // Верх = +1 (вверх), низ = -1 (вниз)
+        // Верх = +1, низ = -1
         const norm = -relY / halfH;
-        const maxDelta = sportMode ? 70 : 50;
-        ctrl.throttleOffset = shapeAxis(norm, maxDelta);
+        if (Math.abs(norm) < 0.08) {
+          ctrl.throttleOverride = null;
+          return;
+        }
+
+        if (norm > 0) {
+          // Вверх: мгновенный разгон от hoverThrottle до 100
+          const base = flightActive ? hoverThrottle : 20;
+          const target = base + norm * (100 - base);
+          ctrl.throttleOverride = clamp(target);
+        } else {
+          // Вниз: быстрое управляемое снижение до -90 / -100
+          const maxDown = sportMode ? 100 : 88;
+          ctrl.throttleOverride = clamp(norm * maxDown);
+        }
       }
 
       function release() {
         activeId = null;
         thumb.style.top = "50%";
-        ctrl.throttleOffset = 0;
+        ctrl.throttleOverride = null;
       }
 
       track.addEventListener("pointerdown", (e) => {
@@ -509,7 +558,7 @@
       let rightDown = false;
 
       function syncYaw() {
-        const yawPower = sportMode ? 85 : 55;
+        const yawPower = sportMode ? 90 : 60;
         if (leftDown && !rightDown) ctrl.yaw = -yawPower;
         else if (rightDown && !leftDown) ctrl.yaw = yawPower;
         else ctrl.yaw = 0;
@@ -557,9 +606,9 @@
         }
 
         stick.style.transform = `translate(${dx}px, ${dy}px)`;
-        const tiltLimit = sportMode ? 95 : 58;
-        ctrl.roll = shapeAxis(dx / maxR, tiltLimit);
-        ctrl.pitch = shapeAxis(-dy / maxR, tiltLimit);
+        const tiltLimit = sportMode ? 95 : 62;
+        ctrl.roll = shapeTilt(dx / maxR, tiltLimit);
+        ctrl.pitch = shapeTilt(-dy / maxR, tiltLimit);
       }
 
       function reset() {
@@ -586,12 +635,19 @@
       pad.addEventListener("lostpointercapture", reset);
     })();
 
-    // Пока ползунок удерживается вверх/вниз, пакеты с новым throttle летят непрерывно
     setInterval(() => {
       const r = ctrl.roll;
       const p = ctrl.pitch;
       const y = ctrl.yaw;
-      const t = flightActive ? clamp(hoverThrottle + ctrl.throttleOffset) : clamp(ctrl.throttleOffset);
+
+      let t = 0;
+      if (ctrl.throttleOverride !== null) {
+        t = ctrl.throttleOverride;
+      } else if (Date.now() < takeoffBoostUntil) {
+        t = 88;
+      } else if (flightActive) {
+        t = hoverThrottle;
+      }
 
       telemetryEl.textContent = `R:${r} P:${p} Y:${y} T:${t}`;
 
@@ -606,7 +662,7 @@
         view.setInt8(4, t);
         enqueuePacket(pkt);
       }
-    }, 30);
+    }, 28);
   </script>
 </body>
 </html>
