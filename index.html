@@ -117,7 +117,6 @@
       padding: 6px 0 2px;
     }
 
-    /* Левая зона: вертикальный слайдер газа + кнопки поворота */
     .left-deck {
       display: flex;
       align-items: center;
@@ -126,7 +125,7 @@
       max-height: 250px;
     }
     .throttle-track {
-      width: 66px;
+      width: 68px;
       height: 100%;
       background: linear-gradient(180deg, #1b2a40 0%, #141923 50%, #26191d 100%);
       border: 2px solid #2c384f;
@@ -145,7 +144,7 @@
       pointer-events: none;
     }
     .throttle-thumb {
-      width: 54px;
+      width: 56px;
       height: 36px;
       border-radius: 12px;
       background: #3fb950;
@@ -190,7 +189,6 @@
       transform: scale(0.95);
     }
 
-    /* Правая зона: аналоговый стик наклона */
     .right-deck {
       display: flex;
       flex-direction: column;
@@ -336,11 +334,11 @@
     }
 
     function shapeAxis(raw, maxLimit) {
-      const deadzone = 0.14;
+      const deadzone = 0.12;
       const abs = Math.abs(raw);
       if (abs < deadzone) return 0;
       const norm = (abs - deadzone) / (1 - deadzone);
-      const curved = Math.pow(norm, 1.55);
+      const curved = Math.pow(norm, 1.45);
       return clamp(Math.sign(raw) * curved * maxLimit);
     }
 
@@ -461,25 +459,27 @@
       hoverValEl.textContent = hoverThrottle;
     });
 
-    // Вертикальный слайдер газа с пружиной в центр
+    // Ползунок газа: держишь вверх/вниз — тянет постоянно пока держишь, отпустил — возвращается в центр
     (function setupThrottle() {
       const track = document.getElementById("throttleTrack");
       const thumb = document.getElementById("throttleThumb");
       let activeId = null;
 
-      function update(clientY) {
+      function applyFromY(clientY) {
         const rect = track.getBoundingClientRect();
-        const pad = 26;
+        const pad = 24;
         const usableH = Math.max(20, rect.height - pad * 2);
-        const relY = Math.max(-usableH / 2, Math.min(usableH / 2, clientY - (rect.top + rect.height / 2)));
+        const halfH = usableH / 2;
+        const relY = Math.max(-halfH, Math.min(halfH, clientY - (rect.top + rect.height / 2)));
         thumb.style.top = `calc(50% + ${relY}px)`;
 
-        const norm = -relY / (usableH / 2); // [-1..1], верх = +1
-        const maxDelta = sportMode ? 65 : 45;
+        // Верх = +1 (вверх), низ = -1 (вниз)
+        const norm = -relY / halfH;
+        const maxDelta = sportMode ? 70 : 50;
         ctrl.throttleOffset = shapeAxis(norm, maxDelta);
       }
 
-      function reset() {
+      function release() {
         activeId = null;
         thumb.style.top = "50%";
         ctrl.throttleOffset = 0;
@@ -488,21 +488,20 @@
       track.addEventListener("pointerdown", (e) => {
         activeId = e.pointerId;
         try { track.setPointerCapture(e.pointerId); } catch (_) {}
-        update(e.clientY);
+        applyFromY(e.clientY);
       });
       track.addEventListener("pointermove", (e) => {
-        if (e.pointerId === activeId) update(e.clientY);
+        if (e.pointerId === activeId) applyFromY(e.clientY);
       });
       track.addEventListener("pointerup", (e) => {
-        if (e.pointerId === activeId) reset();
+        if (e.pointerId === activeId) release();
       });
       track.addEventListener("pointercancel", (e) => {
-        if (e.pointerId === activeId) reset();
+        if (e.pointerId === activeId) release();
       });
-      track.addEventListener("lostpointercapture", reset);
+      track.addEventListener("lostpointercapture", release);
     })();
 
-    // Кнопки поворота (Yaw)
     (function setupYawButtons() {
       const btnL = document.getElementById("btnYawLeft");
       const btnR = document.getElementById("btnYawRight");
@@ -537,7 +536,6 @@
       bindHold(btnR, false);
     })();
 
-    // Правый аналоговый стик наклона
     (function setupTiltStick() {
       const pad = document.getElementById("tiltPad");
       const stick = document.getElementById("tiltStick");
@@ -588,7 +586,7 @@
       pad.addEventListener("lostpointercapture", reset);
     })();
 
-    // Цикл отправки пакетов ~30 Гц
+    // Пока ползунок удерживается вверх/вниз, пакеты с новым throttle летят непрерывно
     setInterval(() => {
       const r = ctrl.roll;
       const p = ctrl.pitch;
@@ -608,7 +606,7 @@
         view.setInt8(4, t);
         enqueuePacket(pkt);
       }
-    }, 33);
+    }, 30);
   </script>
 </body>
 </html>
