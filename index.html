@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>PETRONE Web Controller</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      user-select: none;
+      -webkit-user-select: none;
+      touch-action: none;
+    }
+    body {
+      margin: 0;
+      padding: 12px;
+      background: #0f1115;
+      color: #e6edf3;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      display: flex;
+      flex-direction: column;
+      height: 100dvh;
+      justify-content: space-between;
+      overflow: hidden;
+    }
+    .top-bar {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      justify-content: space-between;
+      background: #161b22;
+      padding: 10px 12px;
+      border-radius: 12px;
+      border: 1px solid #30363d;
+    }
+    .status {
+      font-size: 13px;
+      font-weight: 600;
+      color: #8b949e;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .status.ok { color: #3fb950; }
+    .status.fly { color: #58a6ff; }
+    .btn {
+      border: none;
+      border-radius: 10px;
+      padding: 10px 14px;
+      font-size: 14px;
+      font-weight: 700;
+      color: #fff;
+      cursor: pointer;
+      background: #238636;
+      transition: transform 0.08s, opacity 0.15s;
+    }
+    .btn:active { transform: scale(0.95); }
+    .btn-stop { background: #da3633; }
+    .btn-takeoff { background: #1f6feb; }
+    .btn-land { background: #d29922; color: #000; }
+    .btn-turbo { background: #8957e5; }
+    .btn-turbo.off { background: #30363d; color: #8b949e; }
+
+    .actions {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+      margin: 8px 0;
+    }
+    .actions .btn {
+      padding: 12px 6px;
+      font-size: 13px;
+    }
+
+    .telemetry {
+      text-align: center;
+      font-family: monospace;
+      font-size: 13px;
+      color: #8b949e;
+      background: #161b22;
+      padding: 6px;
+      border-radius: 8px;
+    }
+
+    .pads {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex: 1;
+      padding: 8px 0;
+    }
+    .pad-wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      flex: 1;
+    }
+    .pad-label {
+      font-size: 12px;
+      color: #8b949e;
+      font-weight: 600;
+    }
+    .joystick {
+      width: min(42vw, 175px);
+      height: min(42vw, 175px);
+      background: radial-gradient(circle, #1c2128 0%, #161b22 100%);
+      border: 2px solid #30363d;
+      border-radius: 50%;
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .stick {
+      width: 54px;
+      height: 54px;
+      background: #58a6ff;
+      border-radius: 50%;
+      position: absolute;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+      pointer-events: none;
+    }
+    .stick.left { background: #3fb950; }
+  </style>
+</head>
+<body>
+
+  <div class="top-bar">
+    <div id="status" class="status">Отключён</div>
+    <button id="btnConnect" class="btn">Подключить</button>
+  </div>
+
+  <div class="actions">
+    <button id="btnTakeoff" class="btn btn-takeoff">ВЗЛЁТ</button>
+    <button id="btnLand" class="btn btn-land">ПОСАДКА</button>
+    <button id="btnTurbo" class="btn btn-turbo">TURBO: ON</button>
+    <button id="btnStop" class="btn btn-stop">СТОП</button>
+  </div>
+
+  <div id="telemetry" class="telemetry">R: 0 | P: 0 | Y: 0 | T: 0</div>
+
+  <div class="pads">
+    <div class="pad-wrap">
+      <div class="pad-label">ГАЗ / ПОВОРОТ</div>
+      <div id="joyLeft" class="joystick">
+        <div id="stickLeft" class="stick left"></div>
+      </div>
+    </div>
+    <div class="pad-wrap">
+      <div class="pad-label">ВПЕРЁД / ВБОК</div>
+      <div id="joyRight" class="joystick">
+        <div id="stickRight" class="stick"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const SERVICE_UUID = "c320df00-7891-11e5-8bcf-feff819cdc9f";
+    const NOTIFY_UUID  = "c320df01-7891-11e5-8bcf-feff819cdc9f";
+    const WRITE_UUID   = "c320df02-7891-11e5-8bcf-feff819cdc9f";
+
+    let device = null;
+    let writeChar = null;
+    let flightActive = false;
+    let turbo = true;
+    let isWriting = false;
+
+    const axes = { roll: 0, pitch: 0, yaw: 0, throttle: 0 };
+
+    const statusEl = document.getElementById("status");
+    const telemetryEl = document.getElementById("telemetry");
+    const btnConnect = document.getElementById("btnConnect");
+    const btnTurbo = document.getElementById("btnTurbo");
+
+    function setStatus(text, cls = "") {
+      statusEl.textContent = text;
+      statusEl.className = "status " + cls;
+    }
+
+    function clamp(v) {
+      return Math.max(-100, Math.min(100, Math.round(v)));
+    }
+
+    async function sendPacket(bytes) {
+      if (!writeChar || isWriting) return;
+      isWriting = true;
+      try {
+        const data = new Uint8Array(bytes);
+        if (writeChar.writeValueWithoutResponse) {
+          await writeChar.writeValueWithoutResponse(data);
+        } else {
+          await writeChar.writeValue(data);
+        }
+      } catch (e) {
+        console.warn("BLE write err:", e);
+      } finally {
+        isWriting = false;
+      }
+    }
+
+    async function sendCmdRepeat(bytes, times = 2, delayMs = 35) {
+      for (let i = 0; i < times; i++) {
+        await sendPacket(bytes);
+        if (i < times - 1) await new Promise(r => setTimeout(r, delayMs));
+      }
+    }
+
+    btnConnect.addEventListener("click", async () => {
+      if (!navigator.bluetooth) {
+        alert("Твой браузер не поддерживает Web Bluetooth. Используй Chrome на Android или Bluefy на iPhone.");
+        return;
+      }
+      try {
+        setStatus("Поиск PETRONE...");
+        device = await navigator.bluetooth.requestDevice({
+          filters: [{ namePrefix: "PETRONE" }],
+          optionalServices: [SERVICE_UUID]
+        });
+
+        device.addEventListener("gattserverdisconnected", () => {
+          flightActive = false;
+          writeChar = null;
+          setStatus("Связь потеряна", "");
+        });
+
+        setStatus("Подключение...");
+        const server = await device.gatt.connect();
+        const service = await server.getPrimaryService(SERVICE_UUID);
+        writeChar = await service.getCharacteristic(WRITE_UUID);
+
+        try {
+          const notifyChar = await service.getCharacteristic(NOTIFY_UUID);
+          await notifyChar.startNotifications();
+        } catch (_) {}
+
+        await sendCmdRepeat([0x11, 0x10, 0x10], 2, 40);
+        await new Promise(r => setTimeout(r, 80));
+        await sendCmdRepeat([0x11, 0x02, 0x01], 1, 40);
+
+        setStatus(`Готов: ${device.name}`, "ok");
+      } catch (err) {
+        setStatus("Ошибка: " + err.message);
+      }
+    });
+
+    document.getElementById("btnTakeoff").addEventListener("click", async () => {
+      if (!writeChar) return;
+      flightActive = true;
+      setStatus("В ПОЛЁТЕ", "fly");
+      await sendCmdRepeat([0x11, 0x01, 0x01], 2, 35);
+      await sendCmdRepeat([0x10, 0, 0, 0, turbo ? 90 : 75], 2, 35);
+    });
+
+    document.getElementById("btnLand").addEventListener("click", async () => {
+      if (!writeChar) return;
+      flightActive = false;
+      axes.roll = axes.pitch = axes.yaw = axes.throttle = 0;
+      setStatus("Посадка...", "ok");
+      await sendCmdRepeat([0x11, 0x01, 0x02], 3, 40);
+    });
+
+    document.getElementById("btnStop").addEventListener("click", async () => {
+      flightActive = false;
+      axes.roll = axes.pitch = axes.yaw = axes.throttle = 0;
+      if (!writeChar) return;
+      setStatus("СТОП МОТОРОВ", "");
+      await sendCmdRepeat([0x10, 0, 0, 0, 0], 2, 25);
+      await sendCmdRepeat([0x11, 0x01, 0x03], 3, 30);
+    });
+
+    btnTurbo.addEventListener("click", () => {
+      turbo = !turbo;
+      btnTurbo.textContent = turbo ? "TURBO: ON" : "TURBO: OFF";
+      btnTurbo.classList.toggle("off", !turbo);
+    });
+
+    function setupJoystick(padId, stickId, onMove) {
+      const pad = document.getElementById(padId);
+      const stick = document.getElementById(stickId);
+      let activeId = null;
+
+      function update(clientX, clientY) {
+        const rect = pad.getBoundingClientRect();
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        const maxR = rect.width / 2 - 27;
+
+        let dx = clientX - cx;
+        let dy = clientY - cy;
+        const dist = Math.hypot(dx, dy);
+
+        if (dist > maxR) {
+          dx = (dx / dist) * maxR;
+          dy = (dy / dist) * maxR;
+        }
+
+        stick.style.transform = `translate(${dx}px, ${dy}px)`;
+        onMove(dx / maxR, -dy / maxR);
+      }
+
+      function reset() {
+        activeId = null;
+        stick.style.transform = "translate(0px, 0px)";
+        onMove(0, 0);
+      }
+
+      pad.addEventListener("pointerdown", (e) => {
+        activeId = e.pointerId;
+        pad.setPointerCapture(e.pointerId);
+        update(e.clientX, e.clientY);
+      });
+
+      pad.addEventListener("pointermove", (e) => {
+        if (e.pointerId === activeId) update(e.clientX, e.clientY);
+      });
+
+      pad.addEventListener("pointerup", (e) => {
+        if (e.pointerId === activeId) reset();
+      });
+
+      pad.addEventListener("pointercancel", (e) => {
+        if (e.pointerId === activeId) reset();
+      });
+    }
+
+    setupJoystick("joyLeft", "stickLeft", (nx, ny) => {
+      const limit = turbo ? 100 : 65;
+      axes.yaw = clamp(nx * limit);
+      axes.throttle = clamp(ny * limit);
+    });
+
+    setupJoystick("joyRight", "stickRight", (nx, ny) => {
+      const limit = turbo ? 100 : 65;
+      axes.roll = clamp(nx * limit);
+      axes.pitch = clamp(ny * limit);
+    });
+
+    // Основной цикл отправки осей ~20 Гц
+    setInterval(() => {
+      const r = axes.roll;
+      const p = axes.pitch;
+      const y = axes.yaw;
+      let t = axes.throttle;
+
+      // Если дрон в активном полёте и левый стик в центре — держим лёгкий hover
+      if (flightActive && t === 0) {
+        t = turbo ? 40 : 30;
+      }
+
+      telemetryEl.textContent = `R:${r} | P:${p} | Y:${y} | T:${t}`;
+
+      if (!writeChar) return;
+      if (flightActive || r !== 0 || p !== 0 || y !== 0 || t !== 0) {
+        const pkt = new Uint8Array(5);
+        const view = new DataView(pkt.buffer);
+        view.setUint8(0, 0x10);
+        view.setInt8(1, r);
+        view.setInt8(2, p);
+        view.setInt8(3, y);
+        view.setInt8(4, t);
+        sendPacket(pkt);
+      }
+    }, 50);
+  </script>
+</body>
+</html>
