@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>PETRONE RC Pad</title>
+  <title>PETRONE Flight Controller v5</title>
   <style>
     * {
       box-sizing: border-box;
@@ -44,6 +44,7 @@
     }
     .status.ok { color: #3fb950; }
     .status.fly { color: #58a6ff; }
+    .status.warn { color: #f85149; }
 
     .btn {
       border: none;
@@ -57,9 +58,9 @@
       transition: transform 0.06s;
     }
     .btn:active { transform: scale(0.95); }
-    .btn-connect { background: #238636; }
     .btn-takeoff { background: #1f6feb; }
     .btn-land { background: #d29922; color: #000; }
+    .btn-flip { background: #9e6a03; color: #fff; }
     .btn-calib { background: #262f40; color: #e6edf3; }
     .btn-sport { background: #8957e5; }
     .btn-sport.off { background: #262f40; color: #8b949e; }
@@ -67,13 +68,13 @@
 
     .mid-panel {
       display: grid;
-      grid-template-columns: repeat(5, 1fr);
-      gap: 6px;
+      grid-template-columns: repeat(6, 1fr);
+      gap: 5px;
       margin: 6px 0;
     }
     .mid-panel .btn {
-      padding: 10px 4px;
-      font-size: 12px;
+      padding: 10px 2px;
+      font-size: 11px;
     }
 
     .info-strip {
@@ -101,6 +102,18 @@
       color: #fff;
       font-weight: 800;
       font-size: 15px;
+    }
+    .mode-badge {
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 800;
+      background: #21262d;
+      color: #8b949e;
+    }
+    .mode-badge.flight {
+      background: rgba(88, 166, 255, 0.18);
+      color: #58a6ff;
     }
     .telemetry {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -252,12 +265,13 @@
 
   <div class="top-bar">
     <div id="status" class="status">Отключён</div>
-    <button id="btnConnect" class="btn btn-connect">Подключить</button>
+    <button id="btnConnect" class="btn">Подключить</button>
   </div>
 
   <div class="mid-panel">
     <button id="btnTakeoff" class="btn btn-takeoff">ВЗЛЁТ</button>
     <button id="btnLand" class="btn btn-land">ПОСАДКА</button>
+    <button id="btnFlip" class="btn btn-flip">ФЛИП</button>
     <button id="btnCalib" class="btn btn-calib">КАЛИБР.</button>
     <button id="btnSport" class="btn btn-sport">SPORT: ON</button>
     <button id="btnStop" class="btn btn-stop">СТОП</button>
@@ -265,7 +279,8 @@
 
   <div class="info-strip">
     <div class="hover-box">
-      <span>Газ в центре:</span>
+      <span id="modeBadge" class="mode-badge">GROUND</span>
+      <span>Газ:</span>
       <button id="btnHoverMinus" class="step-btn">−</button>
       <strong id="hoverVal">48</strong>
       <button id="btnHoverPlus" class="step-btn">+</button>
@@ -304,74 +319,287 @@
     const NOTIFY_UUID  = "c320df01-7891-11e5-8bcf-feff819cdc9f";
     const WRITE_UUID   = "c320df02-7891-11e5-8bcf-feff819cdc9f";
 
+    // Знаки осей протокола 0x10 (int8 -100..100): поменяй на -1, если ось инвертирована на прошивке
+    const SIGN = {
+      roll: 1,      // + вправо
+      pitch: 1,     // + вперёд
+      yaw: 1,       // + по часовой / вправо
+      throttle: 1   // + вверх
+    };
+
+    const CFG = {
+      loopIntervalMs: 20,          // 50 Гц внутренний цикл управления
+      minAxisIntervalMs: 35,       // безопасный интервал фоновых пакетов осей 0x10
+      bleWriteTimeoutMs: 220,      // допуск на запись в Web Bluetooth стеке смартфона
+      highPrioGapMs: 15,           // короткая пауза между критическими пакетами в очереди
+      landingStepMs: 180,          // длительность ступени плавной посадки
+      landingTotalSteps: 6,
+      maxTiltRad: 0.52,
+      maxTiltBoost: 1.20,
+      maxHoverWithBoost: 80,
+      yawCouplingDamp: 0.86,
+      hoverMin: 0,
+      hoverMax: 85,
+      hoverDefault: 48,
+      rateLimit: {
+        normal: { maxVel: 440, maxAcc: 2600 },
+        sport:  { maxVel: 680, maxAcc: 4600 }
+      },
+      yawLimit: {
+        normal: { maxVel: 540, maxAcc: 3200 },
+        sport:  { maxVel: 800, maxAcc: 5500 }
+      },
+      thrLimit: {
+        normal: { maxVel: 520, maxAcc: 3000 },
+        sport:  { maxVel: 780, maxAcc: 5000 }
+      }
+    };
+
     let device = null;
     let writeChar = null;
-    let flightActive = false;
+    let flightMode = false;      // false = GROUND, true = FLIGHT
     let landingActive = false;
+    let landingStepIdx = 0;
+    let landingNextStepMs = 0;
+    let flipBusy = false;
+    let flipGen = 0;
     let takeoffBoostUntil = 0;
     let sportMode = true;
-    let hoverThrottle = 48;
-    let writeQueue = Promise.resolve();
+    let hoverThrottle = CFG.hoverDefault;
 
-    const ctrl = {
+    let lastTickMs = performance.now();
+    let lastAxisSendMs = 0;
+    let consecutiveBleErrors = 0;
+
+    const highPrioQueue = [];
+    const lowPrioQueue = [];
+    let queueDraining = false;
+
+    const rawTarget = {
       roll: 0,
       pitch: 0,
       yaw: 0,
       throttleOverride: null
     };
 
+    const axisState = {
+      roll: { val: 0, vel: 0 },
+      pitch: { val: 0, vel: 0 },
+      yaw: { val: 0, vel: 0 },
+      throttle: { val: 0, vel: 0 }
+    };
+
+    let hoverTrimIntegral = 0;
+    let lastYawDeg = null;
+
     const statusEl = document.getElementById("status");
+    const modeBadgeEl = document.getElementById("modeBadge");
     const telemetryEl = document.getElementById("telemetry");
     const hoverValEl = document.getElementById("hoverVal");
     const btnConnect = document.getElementById("btnConnect");
     const btnSport = document.getElementById("btnSport");
+    const throttleThumbEl = document.getElementById("throttleThumb");
+    const tiltStickEl = document.getElementById("tiltStick");
+
+    function isFiniteNum(x) {
+      return typeof x === "number" && Number.isFinite(x);
+    }
+
+    function clamp(v, min = -100, max = 100) {
+      if (!isFiniteNum(v)) return 0;
+      if (v < min) return min;
+      if (v > max) return max;
+      return v;
+    }
+
+    function wrapAngle180(deg) {
+      if (!isFiniteNum(deg)) return 0;
+      return ((deg + 180) % 360 + 360) % 360 - 180;
+    }
+
+    function shortestAngleDeltaDeg(targetDeg, currentDeg) {
+      return wrapAngle180(wrapAngle180(targetDeg) - wrapAngle180(currentDeg));
+    }
+
+    function syncModeBadge() {
+      if (flightMode || landingActive) {
+        modeBadgeEl.textContent = landingActive ? "LANDING" : "FLIGHT";
+        modeBadgeEl.className = "mode-badge flight";
+      } else {
+        modeBadgeEl.textContent = "GROUND";
+        modeBadgeEl.className = "mode-badge";
+      }
+    }
 
     function setStatus(text, cls = "") {
       statusEl.textContent = text;
       statusEl.className = "status " + cls;
+      syncModeBadge();
     }
 
-    function clamp(v) {
-      return Math.max(-100, Math.min(100, Math.round(v)));
+    function resetVisualSticks() {
+      throttleThumbEl.style.top = "50%";
+      tiltStickEl.style.transform = "translate(0px, 0px)";
     }
 
-    // Резкий и быстрый отклик для стика наклона с минимальной мёртвой зоной
     function shapeAgile(raw, maxLimit) {
+      if (!isFiniteNum(raw)) return 0;
+      const r = clamp(raw, -1, 1);
       const deadzone = 0.08;
-      const abs = Math.abs(raw);
+      const abs = Math.abs(r);
       if (abs < deadzone) return 0;
       const norm = (abs - deadzone) / (1 - deadzone);
       const curved = Math.pow(norm, 1.15);
-      return clamp(Math.sign(raw) * curved * maxLimit);
+      return clamp(Math.sign(r) * curved * maxLimit, -100, 100);
+    }
+
+    function stepRateLimited(state, target, maxVel, maxAcc, dt) {
+      const safeTarget = clamp(target, -100, 100);
+      if (!isFiniteNum(state.val)) state.val = 0;
+      if (!isFiniteNum(state.vel)) state.vel = 0;
+      if (!isFiniteNum(dt) || dt <= 0) return state.val;
+
+      const safeAcc = Math.max(10, maxAcc);
+      const safeVel = Math.max(10, maxVel);
+      const error = safeTarget - state.val;
+
+      if (Math.abs(error) < 0.05 && Math.abs(state.vel) < 0.1) {
+        state.val = safeTarget;
+        state.vel = 0;
+        return state.val;
+      }
+
+      let desiredVel;
+      if (Math.abs(state.vel) > 0.1 && Math.sign(state.vel) !== Math.sign(error)) {
+        desiredVel = 0;
+      } else {
+        const stoppingDist = (state.vel * state.vel) / (2 * safeAcc);
+        if (Math.abs(error) <= stoppingDist) {
+          desiredVel = error / Math.max(dt, 0.02);
+        } else {
+          desiredVel = Math.sign(error) * safeVel;
+        }
+      }
+
+      desiredVel = clamp(desiredVel, -safeVel, safeVel);
+      const dv = clamp(desiredVel - state.vel, -safeAcc * dt, safeAcc * dt);
+      state.vel = clamp(state.vel + dv, -safeVel, safeVel);
+      state.val = clamp(state.val + state.vel * dt, -100, 100);
+
+      if ((error > 0 && state.val > safeTarget) || (error < 0 && state.val < safeTarget)) {
+        state.val = safeTarget;
+        state.vel = 0;
+      }
+      return state.val;
     }
 
     function isConnected() {
       return Boolean(device && device.gatt && device.gatt.connected && writeChar);
     }
 
-    function enqueuePacket(bytes) {
-      if (!isConnected()) return Promise.resolve();
-      const copy = new Uint8Array(bytes);
-      writeQueue = writeQueue.then(async () => {
-        if (!isConnected()) return;
-        try {
-          if (typeof writeChar.writeValueWithoutResponse === "function") {
-            await writeChar.writeValueWithoutResponse(copy);
-          } else {
-            await writeChar.writeValue(copy);
-          }
-        } catch (e) {
-          console.warn("BLE write err:", e);
-        }
-      });
-      return writeQueue;
+    function sleepMs(ms) {
+      return new Promise(resolve => setTimeout(resolve, ms));
     }
 
-    async function sendCmdRepeat(bytes, times = 2, delayMs = 25) {
-      for (let i = 0; i < times; i++) {
-        await enqueuePacket(bytes);
-        if (i < times - 1) await new Promise(r => setTimeout(r, delayMs));
+    function withTimeout(promise, ms) {
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("BLE timeout")), ms);
+        promise.then(
+          (res) => { clearTimeout(timer); resolve(res); },
+          (err) => { clearTimeout(timer); reject(err); }
+        );
+      });
+    }
+
+    function enqueueBlePacket(bytes, priority = false) {
+      if (!isConnected() || !(bytes instanceof Uint8Array) || bytes.length === 0) return;
+      const copy = new Uint8Array(bytes);
+      if (priority) {
+        if (copy[0] === 0x11 && copy[1] === 0x01 && copy[2] === 0x03) {
+          highPrioQueue.length = 0;
+          lowPrioQueue.length = 0;
+        }
+        highPrioQueue.push(copy);
+      } else {
+        lowPrioQueue[0] = copy;
       }
+      if (!queueDraining) {
+        void drainBleQueue();
+      }
+    }
+
+    async function drainBleQueue() {
+      if (queueDraining) return;
+      queueDraining = true;
+      try {
+        while (highPrioQueue.length > 0 || lowPrioQueue.length > 0) {
+          if (!isConnected()) {
+            highPrioQueue.length = 0;
+            lowPrioQueue.length = 0;
+            break;
+          }
+          const fromHigh = highPrioQueue.length > 0;
+          const pkt = fromHigh ? highPrioQueue.shift() : lowPrioQueue.shift();
+          if (!pkt) continue;
+          try {
+            const op = (typeof writeChar.writeValueWithoutResponse === "function")
+              ? writeChar.writeValueWithoutResponse(pkt)
+              : writeChar.writeValue(pkt);
+            await withTimeout(op, CFG.bleWriteTimeoutMs);
+            consecutiveBleErrors = 0;
+          } catch (_) {
+            consecutiveBleErrors++;
+            if (consecutiveBleErrors >= 6) {
+              setStatus("Сбой BLE — проверь связь", "warn");
+            }
+          }
+          if (fromHigh && (highPrioQueue.length > 0 || lowPrioQueue.length > 0)) {
+            await sleepMs(CFG.highPrioGapMs);
+          }
+        }
+      } finally {
+        queueDraining = false;
+      }
+    }
+
+    async function waitForQueueIdle(maxWaitMs = 1200) {
+      const deadline = performance.now() + maxWaitMs;
+      while ((queueDraining || highPrioQueue.length > 0) && performance.now() < deadline) {
+        await sleepMs(15);
+      }
+    }
+
+    function cancelFlipState() {
+      flipGen++;
+      flipBusy = false;
+      rawTarget.throttleOverride = null;
+    }
+
+    function resetControlsToSafe() {
+      rawTarget.roll = 0;
+      rawTarget.pitch = 0;
+      rawTarget.yaw = 0;
+      rawTarget.throttleOverride = null;
+      hoverTrimIntegral = 0;
+      resetVisualSticks();
+    }
+
+    function emergencyStop(reason = "СТОП МОТОРОВ") {
+      flightMode = false;
+      landingActive = false;
+      landingStepIdx = 0;
+      cancelFlipState();
+      takeoffBoostUntil = 0;
+      resetControlsToSafe();
+      axisState.roll.val = 0; axisState.roll.vel = 0;
+      axisState.pitch.val = 0; axisState.pitch.vel = 0;
+      axisState.yaw.val = 0; axisState.yaw.vel = 0;
+      axisState.throttle.val = 0; axisState.throttle.vel = 0;
+      setStatus(reason, "warn");
+      if (!isConnected()) return;
+      enqueueBlePacket([0x10, 0, 0, 0, 0], true);
+      enqueueBlePacket([0x11, 0x01, 0x03], true);
+      enqueueBlePacket([0x11, 0x01, 0x03], true);
     }
 
     btnConnect.addEventListener("click", async () => {
@@ -387,10 +615,16 @@
         });
 
         device.addEventListener("gattserverdisconnected", () => {
-          flightActive = false;
+          flightMode = false;
           landingActive = false;
+          landingStepIdx = 0;
+          cancelFlipState();
           writeChar = null;
-          setStatus("Связь потеряна", "");
+          lastAxisSendMs = 0;
+          highPrioQueue.length = 0;
+          lowPrioQueue.length = 0;
+          resetControlsToSafe();
+          setStatus("Связь потеряна", "warn");
         });
 
         setStatus("Подключение...");
@@ -401,81 +635,121 @@
         try {
           const notifyChar = await service.getCharacteristic(NOTIFY_UUID);
           await notifyChar.startNotifications();
+          notifyChar.addEventListener("characteristicvaluechanged", (ev) => {
+            const buf = ev.target && ev.target.value && ev.target.value.buffer;
+            if (!buf) return;
+            const u8 = new Uint8Array(buf);
+            if (u8.length >= 3 && u8[0] === 0x20) {
+              const rawYaw = (u8[1] | (u8[2] << 8)) << 16 >> 16;
+              if (isFiniteNum(rawYaw)) {
+                const nextYaw = wrapAngle180(rawYaw * 0.1);
+                if (lastYawDeg !== null) {
+                  void shortestAngleDeltaDeg(nextYaw, lastYawDeg);
+                }
+                lastYawDeg = nextYaw;
+              }
+            }
+          });
         } catch (_) {}
 
-        await sendCmdRepeat([0x11, 0x10, 0x10], 2, 30);
-        await new Promise(r => setTimeout(r, 60));
-        await sendCmdRepeat([0x11, 0x02, 0x01], 1, 30);
+        flightMode = false;
+        lastAxisSendMs = 0;
+        enqueueBlePacket([0x11, 0x10, 0x10], true);
+        enqueueBlePacket([0x11, 0x02, 0x01], true);
 
+        consecutiveBleErrors = 0;
+        lastTickMs = performance.now();
         setStatus(`Готов: ${device.name || "PETRONE"}`, "ok");
       } catch (err) {
-        setStatus("Ошибка: " + err.message);
+        setStatus("Ошибка: " + (err && err.message ? err.message : String(err)), "warn");
       }
     });
 
     document.getElementById("btnCalib").addEventListener("click", async () => {
-      if (!isConnected()) return;
+      if (!isConnected() || flightMode || landingActive) return;
       setStatus("Калибровка...", "ok");
-      await sendCmdRepeat([0x11, 0x10, 0x10], 1, 25);
-      await sendCmdRepeat([0x11, 0x02, 0x01], 2, 30);
-      setStatus(`Откалиброван: ${device.name || "PETRONE"}`, "ok");
+      enqueueBlePacket([0x11, 0x10, 0x10], true);
+      enqueueBlePacket([0x11, 0x02, 0x01], true);
+      enqueueBlePacket([0x11, 0x02, 0x01], true);
+      await waitForQueueIdle(1200);
+      if (isConnected() && !flightMode && !landingActive) {
+        setStatus(`Откалиброван: ${device.name || "PETRONE"}`, "ok");
+      }
     });
 
-    document.getElementById("btnTakeoff").addEventListener("click", async () => {
+    document.getElementById("btnTakeoff").addEventListener("click", () => {
       if (!isConnected()) return;
       landingActive = false;
-      flightActive = true;
-      takeoffBoostUntil = Date.now() + 450;
+      landingStepIdx = 0;
+      cancelFlipState();
+      flightMode = true;
+      hoverTrimIntegral = 0;
+      const now = performance.now();
+      takeoffBoostUntil = now + 450;
       setStatus("ВЗЛЁТ / В ПОЛЁТЕ", "fly");
-      await sendCmdRepeat([0x11, 0x01, 0x01], 2, 25);
+      enqueueBlePacket([0x11, 0x01, 0x01], true);
+      enqueueBlePacket([0x11, 0x01, 0x01], true);
     });
 
-    document.getElementById("btnLand").addEventListener("click", async () => {
-      if (!isConnected() || landingActive) return;
-      landingActive = true;
-      flightActive = true;
-      takeoffBoostUntil = 0;
-      ctrl.roll = 0;
-      ctrl.pitch = 0;
-      ctrl.yaw = 0;
-      setStatus("Плавная посадка...", "ok");
+    document.getElementById("btnFlip").addEventListener("click", async () => {
+      if (!isConnected() || !flightMode || flipBusy || landingActive) return;
+      flipBusy = true;
+      const myGen = ++flipGen;
+      const prevStatus = statusEl.textContent;
+      setStatus("ФЛИП...", "fly");
 
-      await sendCmdRepeat([0x11, 0x01, 0x02], 2, 25);
+      rawTarget.throttleOverride = 92;
+      await sleepMs(180);
 
-      const ramp = [
-        Math.max(24, hoverThrottle - 14),
-        16,
-        2,
-        -18,
-        -40,
-        -60
-      ];
-
-      for (const stepThrottle of ramp) {
-        if (!landingActive || !isConnected()) return;
-        ctrl.throttleOverride = stepThrottle;
-        await new Promise(r => setTimeout(r, 180));
+      if (myGen !== flipGen || !isConnected() || !flightMode || landingActive) {
+        if (myGen === flipGen) {
+          flipBusy = false;
+          if (!landingActive && rawTarget.throttleOverride === 92) {
+            rawTarget.throttleOverride = null;
+          }
+        }
+        return;
       }
 
-      if (!landingActive) return;
-      flightActive = false;
-      landingActive = false;
-      ctrl.throttleOverride = null;
-      await sendCmdRepeat([0x10, 0, 0, 0, 0], 2, 20);
-      await sendCmdRepeat([0x11, 0x01, 0x03], 3, 25);
-      setStatus(`Сел: ${device.name || "PETRONE"}`, "ok");
+      enqueueBlePacket([0x11, 0x15, 0x01], true);
+      enqueueBlePacket([0x11, 0x15, 0x01], true);
+      await sleepMs(320);
+
+      if (myGen === flipGen) {
+        if (rawTarget.throttleOverride === 92) {
+          rawTarget.throttleOverride = null;
+        }
+        flipBusy = false;
+        if (isConnected() && flightMode && !landingActive) {
+          setStatus(prevStatus.includes("ПОЛЁТ") ? prevStatus : "В ПОЛЁТЕ", "fly");
+        }
+      }
     });
 
-    document.getElementById("btnStop").addEventListener("click", async () => {
-      flightActive = false;
-      landingActive = false;
-      takeoffBoostUntil = 0;
-      ctrl.roll = ctrl.pitch = ctrl.yaw = 0;
-      ctrl.throttleOverride = null;
-      setStatus("СТОП МОТОРОВ", "");
+    document.getElementById("btnLand").addEventListener("click", () => {
       if (!isConnected()) return;
-      await sendCmdRepeat([0x10, 0, 0, 0, 0], 2, 20);
-      await sendCmdRepeat([0x11, 0x01, 0x03], 3, 25);
+      if (landingActive) {
+        emergencyStop("ПОСАДКА — СТОП");
+        return;
+      }
+      landingActive = true;
+      landingStepIdx = 0;
+      landingNextStepMs = performance.now();
+      flightMode = true;
+      cancelFlipState();
+      takeoffBoostUntil = 0;
+      rawTarget.roll = 0;
+      rawTarget.pitch = 0;
+      rawTarget.yaw = 0;
+      rawTarget.throttleOverride = null;
+      hoverTrimIntegral = 0;
+      setStatus("Плавная посадка...", "ok");
+      enqueueBlePacket([0x11, 0x01, 0x02], true);
+      enqueueBlePacket([0x11, 0x01, 0x02], true);
+    });
+
+    document.getElementById("btnStop").addEventListener("click", () => {
+      emergencyStop("СТОП МОТОРОВ");
     });
 
     btnSport.addEventListener("click", () => {
@@ -485,48 +759,52 @@
     });
 
     document.getElementById("btnHoverMinus").addEventListener("click", () => {
-      hoverThrottle = Math.max(0, hoverThrottle - 4);
-      hoverValEl.textContent = hoverThrottle;
+      hoverThrottle = clamp(hoverThrottle - 4, CFG.hoverMin, CFG.hoverMax);
+      hoverValEl.textContent = String(Math.round(hoverThrottle));
     });
 
     document.getElementById("btnHoverPlus").addEventListener("click", () => {
-      hoverThrottle = Math.min(85, hoverThrottle + 4);
-      hoverValEl.textContent = hoverThrottle;
+      hoverThrottle = clamp(hoverThrottle + 4, CFG.hoverMin, CFG.hoverMax);
+      hoverValEl.textContent = String(Math.round(hoverThrottle));
     });
 
-    // Линейный быстрый газ без кривой задержки
     (function setupThrottle() {
       const track = document.getElementById("throttleTrack");
-      const thumb = document.getElementById("throttleThumb");
       let activeId = null;
 
       function applyFromY(clientY) {
-        if (landingActive) landingActive = false;
+        if (!isFiniteNum(clientY)) return;
+        if (landingActive || flipBusy) return;
         const rect = track.getBoundingClientRect();
         const pad = 22;
         const usableH = Math.max(20, rect.height - pad * 2);
         const halfH = usableH / 2;
-        const relY = Math.max(-halfH, Math.min(halfH, clientY - (rect.top + rect.height / 2)));
-        thumb.style.top = `calc(50% + ${relY}px)`;
+        const relY = clamp(clientY - (rect.top + rect.height / 2), -halfH, halfH);
+        throttleThumbEl.style.top = `calc(50% + ${relY}px)`;
 
         const norm = -relY / halfH;
         if (Math.abs(norm) < 0.06) {
-          ctrl.throttleOverride = null;
+          rawTarget.throttleOverride = null;
           return;
         }
 
         if (norm > 0) {
-          const base = flightActive ? hoverThrottle : 30;
-          ctrl.throttleOverride = clamp(base + norm * (100 - base));
+          if (!flightMode) {
+            rawTarget.throttleOverride = clamp(norm * 35, 0, 35);
+          } else {
+            rawTarget.throttleOverride = clamp(hoverThrottle + norm * (100 - hoverThrottle), -100, 100);
+          }
         } else {
-          ctrl.throttleOverride = clamp(norm * 100);
+          rawTarget.throttleOverride = clamp(norm * 100, -100, 100);
         }
       }
 
       function release() {
         activeId = null;
-        thumb.style.top = "50%";
-        ctrl.throttleOverride = null;
+        throttleThumbEl.style.top = "50%";
+        if (!flipBusy && !landingActive) {
+          rawTarget.throttleOverride = null;
+        }
       }
 
       track.addEventListener("pointerdown", (e) => {
@@ -546,7 +824,6 @@
       track.addEventListener("lostpointercapture", release);
     })();
 
-    // Максимально быстрые повороты по Yaw
     (function setupYawButtons() {
       const btnL = document.getElementById("btnYawLeft");
       const btnR = document.getElementById("btnYawRight");
@@ -555,9 +832,9 @@
 
       function syncYaw() {
         const yawPower = sportMode ? 100 : 80;
-        if (leftDown && !rightDown) ctrl.yaw = -yawPower;
-        else if (rightDown && !leftDown) ctrl.yaw = yawPower;
-        else ctrl.yaw = 0;
+        if (leftDown && !rightDown) rawTarget.yaw = -yawPower;
+        else if (rightDown && !leftDown) rawTarget.yaw = yawPower;
+        else rawTarget.yaw = 0;
       }
 
       function bindHold(el, isLeft) {
@@ -583,10 +860,10 @@
 
     (function setupTiltStick() {
       const pad = document.getElementById("tiltPad");
-      const stick = document.getElementById("tiltStick");
       let activeId = null;
 
       function update(clientX, clientY) {
+        if (!isFiniteNum(clientX) || !isFiniteNum(clientY)) return;
         const rect = pad.getBoundingClientRect();
         const cx = rect.left + rect.width / 2;
         const cy = rect.top + rect.height / 2;
@@ -596,22 +873,23 @@
         let dy = clientY - cy;
         const dist = Math.hypot(dx, dy);
 
-        if (dist > maxR) {
-          dx = (dx / dist) * maxR;
-          dy = (dy / dist) * maxR;
+        if (dist > maxR && dist > 1e-6) {
+          const scale = maxR / dist;
+          dx *= scale;
+          dy *= scale;
         }
 
-        stick.style.transform = `translate(${dx}px, ${dy}px)`;
+        tiltStickEl.style.transform = `translate(${dx}px, ${dy}px)`;
         const tiltLimit = sportMode ? 100 : 75;
-        ctrl.roll = shapeAgile(dx / maxR, tiltLimit);
-        ctrl.pitch = shapeAgile(-dy / maxR, tiltLimit);
+        rawTarget.roll = shapeAgile(dx / maxR, tiltLimit);
+        rawTarget.pitch = shapeAgile(-dy / maxR, tiltLimit);
       }
 
       function reset() {
         activeId = null;
-        stick.style.transform = "translate(0px, 0px)";
-        ctrl.roll = 0;
-        ctrl.pitch = 0;
+        tiltStickEl.style.transform = "translate(0px, 0px)";
+        rawTarget.roll = 0;
+        rawTarget.pitch = 0;
       }
 
       pad.addEventListener("pointerdown", (e) => {
@@ -631,34 +909,130 @@
       pad.addEventListener("lostpointercapture", reset);
     })();
 
-    setInterval(() => {
-      const r = ctrl.roll;
-      const p = ctrl.pitch;
-      const y = ctrl.yaw;
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden && (flightMode || landingActive)) {
+        emergencyStop("ФОН — АВТОСТОП");
+      }
+    });
 
-      let t = 0;
-      if (ctrl.throttleOverride !== null) {
-        t = ctrl.throttleOverride;
-      } else if (Date.now() < takeoffBoostUntil) {
-        t = 95;
-      } else if (flightActive) {
-        t = hoverThrottle;
+    function updateLandingProfile(nowMs) {
+      if (!landingActive) return;
+      if (!isConnected()) {
+        emergencyStop("ПОТЕРЯ СВЯЗИ");
+        return;
       }
 
-      telemetryEl.textContent = `R:${r} P:${p} Y:${y} T:${t}`;
+      const ramp = [
+        Math.max(24, hoverThrottle - 14),
+        16,
+        2,
+        -18,
+        -40,
+        -60
+      ];
+
+      if (nowMs >= landingNextStepMs) {
+        if (landingStepIdx < CFG.landingTotalSteps) {
+          rawTarget.throttleOverride = ramp[landingStepIdx];
+          landingStepIdx++;
+          landingNextStepMs = nowMs + CFG.landingStepMs;
+        } else {
+          landingActive = false;
+          landingStepIdx = 0;
+          flightMode = false;
+          rawTarget.throttleOverride = null;
+          axisState.throttle.val = 0;
+          axisState.throttle.vel = 0;
+          setStatus(`Сел: ${device.name || "PETRONE"}`, "ok");
+          enqueueBlePacket([0x10, 0, 0, 0, 0], true);
+          enqueueBlePacket([0x11, 0x01, 0x03], true);
+        }
+      }
+    }
+
+    function computeControlStep(nowMs) {
+      updateLandingProfile(nowMs);
+
+      const rawDt = (nowMs - lastTickMs) / 1000;
+      lastTickMs = nowMs;
+      const dt = clamp(rawDt, 0.004, 0.06);
+
+      const profile = sportMode ? CFG.rateLimit.sport : CFG.rateLimit.normal;
+      const yawProf = sportMode ? CFG.yawLimit.sport : CFG.yawLimit.normal;
+      const thrProf = sportMode ? CFG.thrLimit.sport : CFG.thrLimit.normal;
+
+      const yawRatio = Math.abs(axisState.yaw.val) / 100;
+      const yawCouplingFactor = 1 - (1 - CFG.yawCouplingDamp) * clamp(yawRatio, 0, 1);
+
+      const targetRoll = clamp(rawTarget.roll * yawCouplingFactor, -100, 100);
+      const targetPitch = clamp(rawTarget.pitch * yawCouplingFactor, -100, 100);
+      const targetYaw = clamp(rawTarget.yaw, -100, 100);
+
+      const rSmooth = stepRateLimited(axisState.roll, targetRoll, profile.maxVel, profile.maxAcc, dt);
+      const pSmooth = stepRateLimited(axisState.pitch, targetPitch, profile.maxVel, profile.maxAcc, dt);
+      const ySmooth = stepRateLimited(axisState.yaw, targetYaw, yawProf.maxVel, yawProf.maxAcc, dt);
+
+      const normMag = Math.min(1, Math.hypot(rSmooth, pSmooth) / 100);
+      const tiltRad = normMag * CFG.maxTiltRad;
+      const cosTilt = Math.max(0.5, Math.cos(tiltRad));
+      const tiltBoost = clamp(1 / cosTilt, 1, CFG.maxTiltBoost);
+
+      let desiredThr = 0;
+      if (!flightMode && !landingActive) {
+        desiredThr = rawTarget.throttleOverride !== null ? rawTarget.throttleOverride : 0;
+        hoverTrimIntegral = 0;
+      } else if (rawTarget.throttleOverride !== null) {
+        if (rawTarget.throttleOverride > 0) {
+          desiredThr = clamp(rawTarget.throttleOverride * tiltBoost, -100, 100);
+        } else {
+          desiredThr = clamp(rawTarget.throttleOverride, -100, 100);
+        }
+        hoverTrimIntegral = clamp(hoverTrimIntegral * 0.9, 0, 8);
+      } else if (nowMs < takeoffBoostUntil) {
+        desiredThr = 95;
+      } else {
+        const isHoveringNeutral = Math.abs(rSmooth) < 3 && Math.abs(pSmooth) < 3 && Math.abs(ySmooth) < 3;
+        if (isHoveringNeutral && !landingActive) {
+          hoverTrimIntegral = clamp(hoverTrimIntegral + 0.6 * dt, 0, 8);
+        } else {
+          hoverTrimIntegral = clamp(hoverTrimIntegral - 1.5 * dt, 0, 8);
+        }
+        const safeBaseHover = clamp(hoverThrottle + hoverTrimIntegral, 0, CFG.maxHoverWithBoost);
+        desiredThr = clamp(safeBaseHover * tiltBoost, -100, 100);
+      }
+
+      const tSmooth = stepRateLimited(axisState.throttle, desiredThr, thrProf.maxVel, thrProf.maxAcc, dt);
+
+      const finalR = Math.round(clamp(rSmooth * SIGN.roll, -100, 100));
+      const finalP = Math.round(clamp(pSmooth * SIGN.pitch, -100, 100));
+      const finalY = Math.round(clamp(ySmooth * SIGN.yaw, -100, 100));
+      const finalT = Math.round(clamp(tSmooth * SIGN.throttle, -100, 100));
+
+      return { r: finalR, p: finalP, y: finalY, t: finalT };
+    }
+
+    setInterval(() => {
+      const nowMs = performance.now();
+      const out = computeControlStep(nowMs);
+
+      telemetryEl.textContent = `R:${out.r} P:${out.p} Y:${out.y} T:${out.t}`;
 
       if (!isConnected()) return;
-      if (flightActive || r !== 0 || p !== 0 || y !== 0 || t !== 0) {
-        const pkt = new Uint8Array(5);
-        const view = new DataView(pkt.buffer);
-        view.setUint8(0, 0x10);
-        view.setInt8(1, r);
-        view.setInt8(2, p);
-        view.setInt8(3, y);
-        view.setInt8(4, t);
-        enqueuePacket(pkt);
-      }
-    }, 25);
+      const shouldSend = flightMode || landingActive || out.r !== 0 || out.p !== 0 || out.y !== 0 || out.t !== 0;
+      if (!shouldSend) return;
+
+      if ((nowMs - lastAxisSendMs) < CFG.minAxisIntervalMs) return;
+      lastAxisSendMs = nowMs;
+
+      const pkt = new Uint8Array(5);
+      const view = new DataView(pkt.buffer);
+      view.setUint8(0, 0x10);
+      view.setInt8(1, out.r);
+      view.setInt8(2, out.p);
+      view.setInt8(3, out.y);
+      view.setInt8(4, out.t);
+      enqueueBlePacket(pkt, false);
+    }, CFG.loopIntervalMs);
   </script>
 </body>
 </html>
